@@ -8,9 +8,9 @@
 /// A ternary value {-1, 0, +1}.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trit {
-    NegOne = 0,  // 0b00
-    Zero = 1,    // 0b01
-    PosOne = 2,  // 0b10
+    NegOne = 0, // 0b00
+    Zero = 1,   // 0b01
+    PosOne = 2, // 0b10
 }
 
 impl Trit {
@@ -22,8 +22,12 @@ impl Trit {
             _ => None,
         }
     }
-    pub fn to_i8(self) -> i8 { self as i8 - 1 }
-    pub fn to_bits(self) -> u8 { self as u8 }
+    pub fn to_i8(self) -> i8 {
+        self as i8 - 1
+    }
+    pub fn to_bits(self) -> u8 {
+        self as u8
+    }
 }
 
 /// Packed ternary buffer — 16 trits per u32.
@@ -36,7 +40,10 @@ pub struct PackedTrits {
 impl PackedTrits {
     pub fn new(len: usize) -> Self {
         let words = (len + 15) / 16;
-        Self { data: vec![0u32; words], len }
+        Self {
+            data: vec![0u32; words],
+            len,
+        }
     }
 
     pub fn pack(values: &[Trit]) -> Self {
@@ -65,11 +72,17 @@ impl PackedTrits {
         result
     }
 
-    pub fn len(&self) -> usize { self.len }
-    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 
     /// Bytes used for storage.
-    pub fn storage_bytes(&self) -> usize { self.data.len() * 4 }
+    pub fn storage_bytes(&self) -> usize {
+        self.data.len() * 4
+    }
 
     /// Density compared to FP32 (4 bytes per value).
     pub fn density_vs_f32(&self) -> f64 {
@@ -78,7 +91,13 @@ impl PackedTrits {
 
     /// Ternary matrix multiply via XNOR+popcount.
     /// A[i] * B[j] = popcount(XNOR(pack(A[i]), pack(B[j])))
-    pub fn ternary_matmul(a: &[Trit], b: &[Trit], rows_a: usize, cols_a: usize, cols_b: usize) -> Vec<i32> {
+    pub fn ternary_matmul(
+        a: &[Trit],
+        b: &[Trit],
+        rows_a: usize,
+        cols_a: usize,
+        cols_b: usize,
+    ) -> Vec<i32> {
         let packed_a = Self::pack(a);
         let packed_b = Self::pack(b);
         let mut result = vec![0i32; rows_a * cols_b];
@@ -116,7 +135,12 @@ impl GpuTritReg {
 
     pub fn get(&self, idx: usize) -> Trit {
         let bits = ((self.packed >> (idx * 2)) & 0b11) as u8;
-        match bits { 0 => Trit::NegOne, 1 => Trit::Zero, 2 => Trit::PosOne, _ => Trit::Zero }
+        match bits {
+            0 => Trit::NegOne,
+            1 => Trit::Zero,
+            2 => Trit::PosOne,
+            _ => Trit::Zero,
+        }
     }
 
     /// XNOR-based ternary product (SIMD-friendly).
@@ -140,12 +164,12 @@ impl Z3Verifier {
     pub fn tadd(a: Trit, b: Trit) -> Trit {
         let sum = a.to_i8() + b.to_i8();
         match sum {
-            -2 => Trit::PosOne,  // -2 mod 3 = +1
+            -2 => Trit::PosOne, // -2 mod 3 = +1
             -1 => Trit::NegOne,
             0 => Trit::Zero,
             1 => Trit::PosOne,
-            2 => Trit::NegOne,   // +2 mod 3 = -1
-            _ => Trit::Zero,     // shouldn't happen
+            2 => Trit::NegOne, // +2 mod 3 = -1
+            _ => Trit::Zero,   // shouldn't happen
         }
     }
 
@@ -189,7 +213,9 @@ impl Z3Verifier {
                 for &c in &trits {
                     let ab_c = Self::tadd(Self::tadd(a, b), c);
                     let a_bc = Self::tadd(a, Self::tadd(b, c));
-                    if ab_c != a_bc { return false; }
+                    if ab_c != a_bc {
+                        return false;
+                    }
                 }
             }
         }
@@ -204,7 +230,9 @@ impl Z3Verifier {
                 for &c in &trits {
                     let left = Self::tmul(a, Self::tadd(b, c));
                     let right = Self::tadd(Self::tmul(a, b), Self::tmul(a, c));
-                    if left != right { return false; }
+                    if left != right {
+                        return false;
+                    }
                 }
             }
         }
@@ -218,9 +246,13 @@ mod tests {
 
     #[test]
     fn test_roundtrip() {
-        let values: Vec<Trit> = (0..64).map(|i| match i % 3 {
-            0 => Trit::NegOne, 1 => Trit::Zero, _ => Trit::PosOne,
-        }).collect();
+        let values: Vec<Trit> = (0..64)
+            .map(|i| match i % 3 {
+                0 => Trit::NegOne,
+                1 => Trit::Zero,
+                _ => Trit::PosOne,
+            })
+            .collect();
         let packed = PackedTrits::pack(&values);
         let unpacked = packed.unpack();
         assert_eq!(values, unpacked);
@@ -235,13 +267,21 @@ mod tests {
     }
 
     #[test]
-    fn test_z3_tadd_closure() { assert!(Z3Verifier::verify_tadd_closure()); }
+    fn test_z3_tadd_closure() {
+        assert!(Z3Verifier::verify_tadd_closure());
+    }
     #[test]
-    fn test_z3_tmul_closure() { assert!(Z3Verifier::verify_tmul_closure()); }
+    fn test_z3_tmul_closure() {
+        assert!(Z3Verifier::verify_tmul_closure());
+    }
     #[test]
-    fn test_z3_tadd_associative() { assert!(Z3Verifier::verify_tadd_associative()); }
+    fn test_z3_tadd_associative() {
+        assert!(Z3Verifier::verify_tadd_associative());
+    }
     #[test]
-    fn test_z3_distributivity() { assert!(Z3Verifier::verify_distributivity()); }
+    fn test_z3_distributivity() {
+        assert!(Z3Verifier::verify_distributivity());
+    }
 
     #[test]
     fn test_tadd_table() {
@@ -260,10 +300,24 @@ mod tests {
 
     #[test]
     fn test_gpu_trit_reg() {
-        let vals = [Trit::NegOne, Trit::Zero, Trit::PosOne, Trit::Zero,
-                    Trit::PosOne, Trit::NegOne, Trit::Zero, Trit::PosOne,
-                    Trit::NegOne, Trit::Zero, Trit::PosOne, Trit::Zero,
-                    Trit::PosOne, Trit::NegOne, Trit::Zero, Trit::PosOne];
+        let vals = [
+            Trit::NegOne,
+            Trit::Zero,
+            Trit::PosOne,
+            Trit::Zero,
+            Trit::PosOne,
+            Trit::NegOne,
+            Trit::Zero,
+            Trit::PosOne,
+            Trit::NegOne,
+            Trit::Zero,
+            Trit::PosOne,
+            Trit::Zero,
+            Trit::PosOne,
+            Trit::NegOne,
+            Trit::Zero,
+            Trit::PosOne,
+        ];
         let reg = GpuTritReg::new(vals);
         for (i, &v) in vals.iter().enumerate() {
             assert_eq!(reg.get(i), v);
@@ -277,7 +331,7 @@ mod tests {
         let b = vec![Trit::PosOne, Trit::NegOne, Trit::Zero, Trit::PosOne];
         let c = PackedTrits::ternary_matmul(&a, &b, 2, 2, 2);
         assert_eq!(c.len(), 4);
-        assert_eq!(c[0], 1);  // 1*1 + 0*0 = 1
-        assert_eq!(c[1], -1);  // 1*(-1) + 0*1 = -1
+        assert_eq!(c[0], 1); // 1*1 + 0*0 = 1
+        assert_eq!(c[1], -1); // 1*(-1) + 0*1 = -1
     }
 }
