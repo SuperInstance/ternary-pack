@@ -4,6 +4,13 @@
 //!
 //! Each ternary value maps to 2 bits: -1→00, 0→01, +1→10 (11 unused).
 //! This gives 16 values per u32 register — 16× density over FP32.
+//!
+//! This is not the 2-bit code of `ternary-types` (00 = 0, 01 = +1, 10 = -1).
+//! Do not pass packed words between the two crates.
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 /// A ternary value {-1, 0, +1}.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +46,7 @@ pub struct PackedTrits {
 
 impl PackedTrits {
     pub fn new(len: usize) -> Self {
-        let words = (len + 15) / 16;
+        let words = len.div_ceil(16);
         Self {
             data: vec![0u32; words],
             len,
@@ -86,34 +93,57 @@ impl PackedTrits {
 
     /// Density compared to FP32 (4 bytes per value).
     pub fn density_vs_f32(&self) -> f64 {
+        if self.len == 0 {
+            return 0.0;
+        }
         (self.len as f64 * 4.0) / self.storage_bytes() as f64
     }
 
-    /// Ternary matrix multiply via XNOR+popcount.
-    /// A[i] * B[j] = popcount(XNOR(pack(A[i]), pack(B[j])))
+    /// Integer product of a `rows_a x cols_a` and a `cols_a x cols_b` matrix,
+    /// both row-major, computed 16 lanes at a time with
+    /// [`GpuTritReg::xnor_popcount`].
+    ///
+    /// `None` if a slice does not match its shape or the result would have more
+    /// than 2^26 elements.
     pub fn ternary_matmul(
         a: &[Trit],
         b: &[Trit],
         rows_a: usize,
         cols_a: usize,
         cols_b: usize,
-    ) -> Vec<i32> {
-        let packed_a = Self::pack(a);
-        let packed_b = Self::pack(b);
-        let mut result = vec![0i32; rows_a * cols_b];
-
-        for i in 0..rows_a {
-            for j in 0..cols_b {
-                let mut sum = 0i32;
-                for k in 0..cols_a {
-                    let a_val = a[i * cols_a + k].to_i8() as i32;
-                    let b_val = b[k * cols_b + j].to_i8() as i32;
-                    sum += a_val * b_val;
+    ) -> Option<Vec<i32>> {
+        let size = rows_a.checked_mul(cols_b)?;
+        if rows_a.checked_mul(cols_a) != Some(a.len())
+            || cols_a.checked_mul(cols_b) != Some(b.len())
+            || size > 1 << 26
+        {
+            return None;
+        }
+        let mut result = vec![0i32; size];
+        if cols_a == 0 {
+            return Some(result);
+        }
+        // Pad with zeros, which add nothing to a product.
+        let reg = |values: &mut dyn Iterator<Item = Trit>| {
+            let mut lanes = [Trit::Zero; 16];
+            for (lane, v) in lanes.iter_mut().zip(values) {
+                *lane = v;
+            }
+            GpuTritReg::new(lanes)
+        };
+        for start in (0..cols_a).step_by(16) {
+            let end = cols_a.min(start + 16);
+            let columns: Vec<GpuTritReg> = (0..cols_b)
+                .map(|j| reg(&mut (start..end).map(|k| b[k * cols_b + j])))
+                .collect();
+            for (i, row) in a.chunks(cols_a).enumerate() {
+                let left = reg(&mut row[start..end].iter().copied());
+                for (j, right) in columns.iter().enumerate() {
+                    result[i * cols_b + j] += left.xnor_popcount(right);
                 }
-                result[i * cols_b + j] = sum;
             }
         }
-        result
+        Some(result)
     }
 }
 
@@ -133,7 +163,11 @@ impl GpuTritReg {
         Self { packed }
     }
 
+    /// Lane `idx`; lanes past the 16th read as zero.
     pub fn get(&self, idx: usize) -> Trit {
+        if idx >= 16 {
+            return Trit::Zero;
+        }
         let bits = ((self.packed >> (idx * 2)) & 0b11) as u8;
         match bits {
             0 => Trit::NegOne,
@@ -143,16 +177,14 @@ impl GpuTritReg {
         }
     }
 
-    /// XNOR-based ternary product (SIMD-friendly).
+    /// Inner product of the 16 lanes, using bit operations and population
+    /// counts.
     pub fn xnor_popcount(&self, other: &GpuTritReg) -> i32 {
-        // For each pair of 2-bit values, compute ternary product
-        let mut sum = 0i32;
-        for i in 0..16 {
-            let a = self.get(i).to_i8();
-            let b = other.get(i).to_i8();
-            sum += (a * b) as i32;
-        }
-        sum as i32
+        const LOW: u32 = 0x5555_5555;
+        // A lane is non-zero when its low bit is clear; its high bit is the sign.
+        let both = !self.packed & !other.packed & LOW;
+        let differ = ((self.packed ^ other.packed) >> 1) & both;
+        both.count_ones() as i32 - 2 * differ.count_ones() as i32
     }
 }
 
@@ -329,9 +361,57 @@ mod tests {
         // 2x2 * 2x2
         let a = vec![Trit::PosOne, Trit::Zero, Trit::NegOne, Trit::PosOne];
         let b = vec![Trit::PosOne, Trit::NegOne, Trit::Zero, Trit::PosOne];
-        let c = PackedTrits::ternary_matmul(&a, &b, 2, 2, 2);
+        let c = PackedTrits::ternary_matmul(&a, &b, 2, 2, 2).unwrap();
         assert_eq!(c.len(), 4);
         assert_eq!(c[0], 1); // 1*1 + 0*0 = 1
         assert_eq!(c[1], -1); // 1*(-1) + 0*1 = -1
+    }
+
+    fn trits(s: &mut u64, n: usize) -> Vec<Trit> {
+        (0..n)
+            .map(|_| {
+                *s ^= *s << 13;
+                *s ^= *s >> 7;
+                *s ^= *s << 17;
+                Trit::from_i8((*s % 3) as i8 - 1).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_matmul_matches_scalar_and_refuses_bad_shapes() {
+        let mut s = 29;
+        for _ in 0..200 {
+            let (r, k, c) = (
+                1 + (s % 4) as usize,
+                (s % 40) as usize,
+                1 + (s % 3) as usize,
+            );
+            let (a, b) = (trits(&mut s, r * k), trits(&mut s, k * c));
+            let got = PackedTrits::ternary_matmul(&a, &b, r, k, c).unwrap();
+            for i in 0..r {
+                for j in 0..c {
+                    let want: i32 = (0..k)
+                        .map(|x| (a[i * k + x].to_i8() * b[x * c + j].to_i8()) as i32)
+                        .sum();
+                    assert_eq!(got[i * c + j], want);
+                }
+            }
+        }
+        let one = [Trit::PosOne];
+        assert!(PackedTrits::ternary_matmul(&one, &one, 2, 1, 1).is_none());
+        assert!(PackedTrits::ternary_matmul(&[], &[], usize::MAX, 0, 2).is_none());
+    }
+
+    #[test]
+    fn test_register_product_ignores_the_unused_code() {
+        let a = GpuTritReg { packed: u32::MAX };
+        let b = GpuTritReg { packed: 0 };
+        assert_eq!(a.xnor_popcount(&b), 0);
+    }
+
+    #[test]
+    fn test_empty_density_is_a_number() {
+        assert_eq!(PackedTrits::new(0).density_vs_f32(), 0.0);
     }
 }
